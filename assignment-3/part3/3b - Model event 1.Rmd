@@ -1,0 +1,323 @@
+---
+title: "code"
+output: html_document
+date: "2026-11-18"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# INIT
+
+```{r}
+library(ctsmTMB)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+```
+
+```{r}
+raw <- read.csv('../data/ex3_largecase.csv', check.names = FALSE)
+names(raw) <- trimws(names(raw))
+required <- c('Timestamp', 'Rainfall', 'Pumpflow', 'Volume', 'Event_ID')
+stopifnot(all(required %in% names(raw)))
+
+raw$Timestamp <- as.POSIXct(raw$Timestamp, format = '%Y-%m-%d %H:%M:%S', tz = 'UTC')
+stopifnot(!anyNA(raw$Timestamp))
+
+storms <- raw %>%
+  arrange(Event_ID, Timestamp) %>%
+  group_by(Event_ID) %>%
+  mutate(t = as.numeric(difftime(Timestamp, first(Timestamp), units = 'hours'))) %>%
+  ungroup()
+
+print(storms %>% group_by(Event_ID) %>% summarise(
+  samples = n(), duration_hours = max(t),
+  max_rain_um_min = max(Rainfall, na.rm = TRUE),
+  max_pump_m3_min = max(Pumpflow, na.rm = TRUE),
+  max_volume_m3 = max(Volume, na.rm = TRUE), .groups = 'drop'
+))
+
+# The variables have different units, so plot them on separate rows.
+storms %>%
+  select(Event_ID, t, Rainfall, Pumpflow, Volume) %>%
+  pivot_longer(c(Rainfall, Pumpflow, Volume), names_to = 'Variable', values_to = 'Value') %>%
+  mutate(Variable = factor(Variable, levels = c('Rainfall', 'Pumpflow', 'Volume'))) %>%
+  ggplot(aes(t, Value)) +
+  geom_line(linewidth = 0.35) +
+  facet_grid(Variable ~ Event_ID, scales = 'free_y') +
+  labs(x = 'Hours since event start (UTC)', y = NULL,
+       title = 'Rainfall, pumping, and storage across the six events') +
+  theme_bw() -> p_events
+print(p_events)
+ggsave('assets/stormwater_all_events.png', p_events, width = 15, height = 8, dpi = 160)
+
+# -------------------------------------------------------------------
+```
+
+```{r}
+EVENT_ID <- 1
+one <- storms %>% filter(Event_ID == EVENT_ID) %>% arrange(Timestamp)
+stopifnot(nrow(one) > 2, !anyNA(one[, c('Rainfall', 'Pumpflow', 'Volume', 't')]))
+
+# We use t in HOURS and all water states/flows in THOUSAND m^3.
+# Rainfall (um/min) -> (mm/h) via *60/1000.
+# A (effective km^2) times rainfall (mm/h) gives 1000 m^3/h.
+# Pumpflow (m^3/min) -> (1000 m^3/h) via *60/1000.
+# Volume (m^3) -> (1000 m^3) via /1000.
+fit_data <- data.frame(
+  t = one$t,
+  Rainfall = one$Rainfall * 60 / 1000,
+  Pumpflow = one$Pumpflow * 60 / 1000,
+  Y = one$Volume / 1000
+)
+
+# The provided rainfall and pumpflow are 5-minute interval averages.
+# As a first approximation we treat each as constant over its forward interval.
+# Y is the instantaneous storage reading at each timestamp.
+stopifnot(all(diff(fit_data$t) > 0))
+
+model <- ctsmTMB$new()
+model$setModelname('stormwater_four_state_event1')
+
+# Sigmoid overflow q = (3/Ko)*x2/(1+exp[-2*(x2-beta)]).
+# Fixing sigmoid steepness at 2 reduces parameter confounding initially.
+model$addSystem(
+  dx1 ~ (A * Rainfall - (3/K1)*x1)*dt + sigma*dw1,
+  dx2 ~ ((3/K1)*x1 - (3/K2)*x2 -
+           (3/Ko)*x2/(1 + exp(-2*(x2-beta))))*dt + sigma*dw2,
+  dx3 ~ ((3/Ko)*x2/(1 + exp(-2*(x2-beta))) -
+           (3/K3)*x3)*dt + sigma*dw3,
+  dx4 ~ (
+  (3/K3)*x3 -
+  Pumpflow * x4^2 / (x4^2 + 0.1^2)
+)*dt + sigma*dw4
+)
+model$addObs(Y ~ x4)
+model$setVariance(Y ~ sigma_Y^2)
+model$setAlgebraics(
+  sigma ~ exp(logsigma),
+  sigma_Y ~ exp(logsigma_Y)
+)
+
+# Starting values and bounds are heuristics, not calibrated results.
+model$setParameter(
+  A = c(initial = 4, lower = 0.01, upper = 200),
+  K1 = c(initial = 3, lower = 0.1, upper = 50),
+  K2 = c(initial = 3, lower = 0.1, upper = 50),
+  K3 = c(initial = 3, lower = 0.1, upper = 50),
+  Ko = c(initial = 3, lower = 0.1, upper = 50),
+  beta = c(initial = 3, lower = 0, upper = 50),
+  logsigma = log(c(initial = 0.3, lower = 0.001, upper = 20)),
+  logsigma_Y = log(c(initial = 0.3, lower = 0.05, upper = 20))
+)
+model$addInput(Rainfall, Pumpflow)
+model$setInitialState(list(mean = c(0, 0, 0, fit_data$Y[1]), 0.1*diag(4)))
+
+fit <- model$estimate(data = fit_data, method = 'ekf', compile = TRUE)
+print(summary(fit))
+cat('Negative log-likelihood:', fit$nll, '\n')
+print(fit$par.fixed)
+
+```
+
+
+```{r}
+library(ggplot2)
+
+pred <- model$predict(
+  data = fit_data,
+  k.ahead = 1e6,
+  method = "ekf"
+)
+
+ggplot() +
+  geom_line(
+    data = fit_data,
+    aes(x = t, y = Y, color = "Observed"),
+    linewidth = 1
+  ) +
+  geom_line(
+    data = pred$observations,
+    aes(x = t.j, y = Y, color = "Model"),
+    linewidth = 1
+  ) +
+  labs(
+    title = "Stormwater storage: Event 1",
+    x = "Time (hours)",
+    y = "Storage volume (1000 m³)",
+    color = NULL
+  ) +
+  theme_minimal()
+```
+```{r}
+library(deSolve)
+library(ggplot2)
+library(tidyr)
+
+# Estimated parameters
+p <- fit$par.fixed
+
+# Interpolate the measured inputs
+rain <- approxfun(fit_data$t, fit_data$Rainfall, rule = 2)
+pump <- approxfun(fit_data$t, fit_data$Pumpflow, rule = 2)
+
+# Define deterministic system
+stormwater <- function(t, state, parameters) {
+
+  with(as.list(c(state, parameters)), {
+
+    overflow <- (3 / Ko) * x2 /
+      (1 + exp(-2 * (x2 - beta)))
+
+    dx1 <- A * rain(t) - (3 / K1) * x1
+
+    dx2 <- (3 / K1) * x1 -
+      (3 / K2) * x2 - overflow
+
+    dx3 <- overflow - (3 / K3) * x3
+
+    dx4 <- (3 / K3) * x3 - pump(t)
+    
+    list(c(dx1, dx2, dx3, dx4))
+  })
+}
+
+# Initial states
+initial <- c(
+  x1 = 0,
+  x2 = 0,
+  x3 = 0,
+  x4 = fit_data$Y[1]
+)
+
+# Simulate
+simulation <- ode(
+  y = initial,
+  times = fit_data$t,
+  func = stormwater,
+  parms = p
+)
+
+simulation <- as.data.frame(simulation)
+
+# Plot states
+simulation_long <- pivot_longer(
+  simulation,
+  cols = c(x1, x2, x3, x4),
+  names_to = "State",
+  values_to = "Volume"
+)
+
+ggplot(simulation_long, aes(time, Volume)) +
+  geom_line() +
+  facet_wrap(~State, scales = "free_y", ncol = 2) +
+  labs(
+    title = "Estimated state trajectories",
+    x = "Time (hours)",
+    y = "Volume (1000 m³)"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Calculate residuals
+residuals_df <- data.frame(
+  time = fit_data$t,
+  residual = fit_data$Y - simulation$x4
+)
+
+# Residual plot
+ggplot(residuals_df, aes(x = time, y = residual)) +
+  geom_line(color = "steelblue", linewidth = 0.8) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  labs(
+    title = "Residuals: Observed - Simulated",
+    x = "Time (hours)",
+    y = "Residual (1000 m³)"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+acf(
+  residuals_df$residual,
+  main = "ACF of simulation residuals"
+)
+```
+
+
+
+```{r}
+# Estimated overflow from simulated sewer state
+simulation$overflow <- with(simulation,
+  (3 / as.numeric(p["Ko"])) * x2 /
+  (1 + exp(-2 * (x2 - as.numeric(p["beta"]))))
+)
+
+ggplot(simulation, aes(time, overflow)) +
+  geom_line() +
+  labs(
+    title = "Estimated sewer overflow",
+    x = "Time (hours)",
+    y = "Overflow (1000 m³/h)"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# Observed inflow reconstructed from mass balance
+dt <- diff(fit_data$t)
+
+observed_inflow <- diff(fit_data$Y) / dt +
+  head(fit_data$Pumpflow, -1)
+
+# Modelled inflow from stormwater tunnel
+model_inflow <- (3 / as.numeric(p["K3"])) *
+  head(simulation$x3, -1)
+
+inflow_df <- data.frame(
+  time = head(fit_data$t, -1),
+  Observed = observed_inflow,
+  Modelled = model_inflow
+)
+
+library(tidyr)
+
+inflow_long <- pivot_longer(
+  inflow_df,
+  cols = c(Observed, Modelled),
+  names_to = "Type",
+  values_to = "Inflow"
+)
+
+ggplot(inflow_long, aes(time, Inflow, color = Type)) +
+  geom_line() +
+  labs(
+    title = "Observed vs modelled storage inflow",
+    x = "Time (hours)",
+    y = "Inflow (1000 m³/h)"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+fit <- model$estimate(
+  data = fit_data,
+  method = "ekf",
+  compile = TRUE
+)
+plot(fit)
+```
+
+```{r}
+# Residuals: Observed - Simulated
+residuals <- fit_data$Y - simulation$x4
+
+# Normal Q-Q plot
+qqnorm(residuals, main = "Q-Q Plot of Simulation Residuals")
+qqline(residuals, col = "red", lwd = 2)
+```
+
+
