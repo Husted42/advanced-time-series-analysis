@@ -1,0 +1,648 @@
+---
+title: "Computer Exercise 3 — Stormwater grey-box model: full dataset"
+author: ""
+date: "2026-11-18"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 5)
+```
+
+# Objective
+
+Fit **one four-state grey-box model to all six stormwater events jointly**. The
+physical parameters and process/measurement noise parameters are shared across
+events. Each storm has its **own time origin and initial state**. The joint
+objective is the sum of six EKF negative log-likelihoods:
+
+\[
+\hat\theta = \underset{\theta}{\arg\min}\,
+\sum_{j=1}^{6}\mathrm{NLL}_j(\theta).
+\]
+
+This is different from estimating six models and averaging parameters, or
+joining the event data into a single continuous time series.
+
+## Packages
+
+```{r packages}
+library(ctsmTMB)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(deSolve)
+```
+
+## Settings
+
+```{r settings}
+DATA_PATH <- "../data/ex3_largecase.csv"  # Same path as your original code.Rmd
+OUT_DIR <- "stormwater_joint_results"
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+# Uses exactly the four-state SDEs from the uploaded code.Rmd, including the
+# smooth pumping term x4^2 / (x4^2 + 0.1^2). This does NOT rigorously force x4>=0.
+PUMP_EPS <- 0.1
+INITIAL_COV <- 0.1 * diag(4)
+
+# Optional: smaller sample for debugging the code (full dataset uses Inf).
+MAX_POINTS_PER_EVENT <- Inf
+```
+
+# Data preparation
+
+```{r data}
+raw <- read.csv(DATA_PATH, check.names = FALSE)
+names(raw) <- trimws(names(raw))
+required <- c("Timestamp", "Rainfall", "Pumpflow", "Volume", "Event_ID")
+stopifnot(all(required %in% names(raw)))
+
+raw$Timestamp <- as.POSIXct(
+  raw$Timestamp, format = "%Y-%m-%d %H:%M:%S", tz = "UTC"
+)
+stopifnot(!anyNA(raw$Timestamp))
+
+storms <- raw %>%
+  arrange(Event_ID, Timestamp) %>%
+  group_by(Event_ID) %>%
+  mutate(t = as.numeric(difftime(Timestamp, first(Timestamp), units = "hours"))) %>%
+  ungroup()
+
+event_ids <- sort(unique(storms$Event_ID))
+stopifnot(length(event_ids) == 6L)
+
+# Units: t [hours], x1...x4 and Y [1000 m^3], rainfall [mm/hour],
+# pumpflow [1000 m^3/hour], A [km^2].
+make_event_data <- function(id) {
+  one <- storms %>% filter(Event_ID == id) %>% arrange(Timestamp)
+  if (is.finite(MAX_POINTS_PER_EVENT)) one <- head(one, MAX_POINTS_PER_EVENT)
+  stopifnot(nrow(one) > 2, !anyNA(one[, c("Rainfall", "Pumpflow", "Volume", "t")]))
+  out <- data.frame(
+    t = one$t,
+    Rainfall = one$Rainfall * 60 / 1000,
+    Pumpflow = one$Pumpflow * 60 / 1000,
+    Y = one$Volume / 1000
+  )
+  stopifnot(all(diff(out$t) > 0))
+  out
+}
+
+event_data <- setNames(lapply(event_ids, make_event_data), as.character(event_ids))
+
+summary_events <- bind_rows(lapply(names(event_data), function(id) {
+  d <- event_data[[id]]
+  data.frame(Event = id, Observations = nrow(d),
+             Duration_hours = max(d$t), Max_storage_1000m3 = max(d$Y),
+             Max_rain_mm_h = max(d$Rainfall), Max_pump_1000m3_h = max(d$Pumpflow))
+}))
+knitr::kable(summary_events, digits = 3)
+write.csv(summary_events, file.path(OUT_DIR, "events_summary.csv"), row.names = FALSE)
+```
+
+```{r plot-input-data, fig.width=15, fig.height=8}
+storms %>%
+  select(Event_ID, t, Rainfall, Pumpflow, Volume) %>%
+  pivot_longer(c(Rainfall, Pumpflow, Volume), names_to = "Variable", values_to = "Value") %>%
+  mutate(Variable = factor(Variable, levels = c("Rainfall", "Pumpflow", "Volume"))) %>%
+  ggplot(aes(t, Value)) +
+  geom_line(linewidth = 0.35) +
+  facet_grid(Variable ~ Event_ID, scales = "free_y") +
+  labs(title = "Raw rainfall, pumping and storage for all six events",
+       x = "Hours since event start", y = NULL) +
+  theme_bw()
+```
+
+# Mathematical model
+
+The four states are ground/surface water ($X_1$), combined sewer ($X_2$),
+stormwater tunnel ($X_3$), and storage tower ($X_4$). The overflow and
+state-dependent effective pumping are
+
+\[
+Q_o(X_2) = \frac{3X_2}{K_o[1+\exp\{-2(X_2-\beta)\}]},
+\qquad
+P_{\mathrm{eff}}(X_4,P) = P\frac{X_4^2}{X_4^2+0.1^2}.
+\]
+
+\[
+\begin{aligned}
+ dX_{1,t} &= (AR_t-3X_{1,t}/K_1)\,dt+\sigma\,dW_{1,t},\\
+ dX_{2,t} &= (3X_{1,t}/K_1-3X_{2,t}/K_2-Q_o(X_{2,t}))\,dt+\sigma\,dW_{2,t},\\
+ dX_{3,t} &= (Q_o(X_{2,t})-3X_{3,t}/K_3)\,dt+\sigma\,dW_{3,t},\\
+ dX_{4,t} &= (3X_{3,t}/K_3-P_{\mathrm{eff}}(X_{4,t},P_t))\,dt+\sigma\,dW_{4,t},\\
+ Y_{t_i} &= X_{4,t_i}+e_{t_i},\qquad e_{t_i}\sim N(0,\sigma_Y^2).
+\end{aligned}
+\]
+
+**Caveat:** The pumping adjustment is a phenomenological approximation and
+is not a strict nonnegative-state constraint; the additive SDE noise still
+allows negative states. The observed pumpflow has been modified in the model.
+
+# Construct the shared `ctsmTMB` model
+
+The model structure below is copied from the original **Event 1** model.
+Only the estimation workflow changes: we now use one likelihood per event,
+sharing the same parameter vector.
+
+```{r model}
+model <- ctsmTMB$new()
+model$setModelname("stormwater_four_state_joint_all_events")
+
+model$addSystem(
+  dx1 ~ (A * Rainfall - (3/K1)*x1)*dt + sigma*dw1,
+  dx2 ~ ((3/K1)*x1 - (3/K2)*x2 -
+           (3/Ko)*x2/(1 + exp(-2*(x2-beta))))*dt + sigma*dw2,
+  dx3 ~ ((3/Ko)*x2/(1 + exp(-2*(x2-beta))) -
+           (3/K3)*x3)*dt + sigma*dw3,
+  dx4 ~ ((3/K3)*x3 -
+           Pumpflow*x4^2/(x4^2 + 0.1^2))*dt + sigma*dw4
+)
+model$addObs(Y ~ x4)
+model$setVariance(Y ~ sigma_Y^2)
+model$setAlgebraics(sigma ~ exp(logsigma), sigma_Y ~ exp(logsigma_Y))
+
+model$setParameter(
+  A = c(initial = 4, lower = 0.01, upper = 200),
+  K1 = c(initial = 3, lower = 0.1, upper = 50),
+  K2 = c(initial = 3, lower = 0.1, upper = 50),
+  K3 = c(initial = 3, lower = 0.1, upper = 50),
+  Ko = c(initial = 3, lower = 0.1, upper = 50),
+  beta = c(initial = 3, lower = 0, upper = 50),
+  logsigma = log(c(initial = 0.3, lower = 0.001, upper = 20)),
+  logsigma_Y = log(c(initial = 0.3, lower = 0.05, upper = 20))
+)
+model$addInput(Rainfall, Pumpflow)
+
+initial_state <- function(data) {
+  list(mean = c(0, 0, 0, data$Y[1]), INITIAL_COV)
+}
+
+model$setInitialState(initial_state(event_data[[1]]))
+```
+
+# Joint parameter estimation using all six events
+
+**Important:** `model$estimate(data=...)` normally expects a single event
+`data.frame`. Instead, we use the package's documented `model$likelihood()`
+method to extract an independent EKF likelihood for each event. This
+reinitializes the filter at every event boundary.
+
+```{r event-likelihoods}
+# One negative-log-likelihood function per independent event.
+# Separate initial mean/covariance; identical eight physical/noise parameters.
+event_nll <- setNames(lapply(names(event_data), function(id) {
+  d <- event_data[[id]]
+  cat("Constructing likelihood for event", id, "\n")
+  model$likelihood(
+    data = d,
+    method = "ekf",
+    initial.state = initial_state(d),
+    estimate.initial.state = FALSE,
+    silent = TRUE
+  )
+}), names(event_data))
+
+parameter_names <- names(event_nll[[1]]$par)
+stopifnot(all(vapply(event_nll, function(obj) {
+  identical(names(obj$par), parameter_names)
+}, logical(1))))
+
+start <- event_nll[[1]]$par
+bounds <- model$getParameters()
+lower <- setNames(bounds[parameter_names, "lower"], parameter_names)
+upper <- setNames(bounds[parameter_names, "upper"], parameter_names)
+stopifnot(length(start) == 8L, all(start >= lower), all(start <= upper))
+
+# Sum event contributions; gradients are automatic differentiation outputs.
+# Guard against optimizer trial points that produce non-finite filter results.
+joint_fn <- function(theta) {
+  val <- tryCatch(sum(vapply(event_nll, function(obj) {
+    as.numeric(obj$fn(theta))
+  }, numeric(1))), error = function(e) Inf)
+  if (is.finite(val)) val else 1e30
+}
+
+joint_gr <- function(theta) {
+  # Each likelihood expects the same shared parameter order.
+  g <- tryCatch(Reduce(`+`, lapply(event_nll, function(obj) {
+    as.numeric(obj$gr(theta))
+  })), error = function(e) rep(NA_real_, length(theta)))
+  if (all(is.finite(g))) g else rep(0, length(theta))
+}
+
+cat("Initial joint NLL:", joint_fn(start), "\n")
+stopifnot(is.finite(joint_fn(start)), joint_fn(start) < 1e29)
+```
+
+```{r optimize-joint}
+# One global estimate, based on ALL six event-specific likelihoods.
+# nlminb handles the original positivity and physical parameter bounds.
+opt <- nlminb(
+  start = start,
+  objective = joint_fn,
+  gradient = joint_gr,
+  lower = lower,
+  upper = upper,
+  control = list(iter.max = 400, eval.max = 800, trace = 1)
+)
+
+theta_hat <- setNames(as.numeric(opt$par), parameter_names)
+joint_nll <- joint_fn(theta_hat)
+cat("Optimizer convergence code:", opt$convergence, "\n")
+cat("Optimizer message:", opt$message, "\n")
+cat("Joint negative log-likelihood:", joint_nll, "\n")
+cat("Maximum absolute gradient component:", max(abs(joint_gr(theta_hat))), "\n")
+print(theta_hat)
+
+if (opt$convergence != 0) {
+  warning("Optimizer did not return convergence code 0. Inspect estimates and try alternative starts.")
+}
+
+parameter_table <- data.frame(
+  Parameter = names(theta_hat),
+  Estimate = unname(theta_hat),
+  Lower = unname(lower),
+  Upper = unname(upper),
+  At_boundary = abs(theta_hat - lower) < 1e-4 |
+    abs(theta_hat - upper) < 1e-4
+)
+knitr::kable(parameter_table, digits = 5)
+write.csv(parameter_table, file.path(OUT_DIR, "joint_parameters.csv"), row.names = FALSE)
+
+```
+
+## Likelihood contribution from each event
+
+```{r likelihood-by-event}
+event_fit_table <- bind_rows(lapply(names(event_nll), function(id) {
+  data.frame(Event = id, N = nrow(event_data[[id]]),
+             NLL = as.numeric(event_nll[[id]]$fn(theta_hat)))
+})) %>% mutate(NLL_per_observation = NLL / N)
+knitr::kable(event_fit_table, digits = 4)
+stopifnot(isTRUE(all.equal(sum(event_fit_table$NLL), joint_nll,
+                           tolerance = 1e-5)))
+write.csv(event_fit_table, file.path(OUT_DIR, "joint_event_likelihood.csv"),
+          row.names = FALSE)
+```
+
+# Predictions for all events with shared parameters
+
+`ctsmTMB$predict()` is called separately for each event, with the **same**
+`theta_hat` and a reset initial state. The plotted predictions below are
+**one-step-ahead EKF predictions**, not deterministic unconstrained simulations.
+
+```{r ekf-predictions}
+predictions <- setNames(lapply(names(event_data), function(id) {
+  d <- event_data[[id]]
+  cat("Predicting event", id, "\n")
+  model$predict(
+    data = d,
+    pars = theta_hat,
+    method = "ekf",
+    k.ahead = 1,
+    return.k.ahead = 1,
+    initial.state = initial_state(d),
+    estimate.initial.state = FALSE,
+    silent = TRUE
+  )
+}), names(event_data))
+
+# The observation output convention is the same as in code.Rmd:
+# observations$t.j is prediction target time, observations$Y its prediction.
+get_one_step <- function(id) {
+  obs <- as.data.frame(predictions[[id]]$observations)
+
+  stopifnot(all(c("t.j", "Y") %in% names(obs)))
+
+  obs <- obs[
+    is.finite(obs$t.j) & is.finite(obs$Y),
+    ,
+    drop = FALSE
+  ]
+
+  data.frame(
+    Event = id,
+    t = obs$t.j,
+    Predicted = obs$Y
+  )
+}
+
+pred_df <- bind_rows(lapply(names(event_data), get_one_step))
+obs_df <- bind_rows(lapply(names(event_data), function(id) {
+  d <- event_data[[id]]
+  data.frame(Event = id, t = d$t, Observed = d$Y)
+}))
+
+# Match by rounded time to avoid sub-microsecond floating-point differences.
+# Each event's time stamps are unique.
+obs_df$time_key <- round(obs_df$t, 8)
+pred_df$time_key <- round(pred_df$t, 8)
+compare_df <- left_join(obs_df, pred_df[, c("Event", "time_key", "Predicted")],
+                        by = c("Event", "time_key"))
+compare_df <- compare_df %>% mutate(Residual = Observed - Predicted)
+cat("Number of one-step predictions matched:", sum(!is.na(compare_df$Predicted)),
+    "/", nrow(compare_df), "\n")
+stopifnot(sum(!is.na(compare_df$Predicted)) > 0)
+write.csv(compare_df, file.path(OUT_DIR, "joint_one_step_predictions.csv"),
+          row.names = FALSE)
+```
+
+```{r observed-vs-predicted, fig.width=14, fig.height=9}
+compare_df %>%
+  select(Event, t, Observed, Predicted) %>%
+  pivot_longer(c(Observed, Predicted), names_to = "Series", values_to = "Volume") %>%
+  ggplot(aes(t, Volume, color = Series)) +
+  geom_line(linewidth = 0.65, na.rm = TRUE) +
+  facet_wrap(~ Event, scales = "free_x", ncol = 2) +
+  labs(title = "All events: observed versus one-step EKF prediction",
+       subtitle = "Shared parameters, independent filter initialization",
+       x = "Time since event start (hours)", y = "Storage (1000 m³)") +
+  theme_minimal()
+```
+
+## Prediction accuracy
+
+```{r metrics}
+metrics <- compare_df %>%
+  filter(is.finite(Observed), is.finite(Predicted)) %>%
+  group_by(Event) %>%
+  summarise(N = n(),
+            RMSE = sqrt(mean(Residual^2)),
+            MAE = mean(abs(Residual)),
+            Bias = mean(Residual),
+            .groups = "drop")
+metrics <- bind_rows(metrics, data.frame(
+  Event = "ALL (pooled)",
+  N = sum(metrics$N),
+  RMSE = sqrt(mean(compare_df$Residual^2, na.rm = TRUE)),
+  MAE = mean(abs(compare_df$Residual), na.rm = TRUE),
+  Bias = mean(compare_df$Residual, na.rm = TRUE)
+))
+knitr::kable(metrics, digits = 4)
+write.csv(metrics, file.path(OUT_DIR, "joint_prediction_metrics.csv"), row.names = FALSE)
+```
+
+# Residual diagnostics
+
+These are **observed minus one-step-ahead predicted volumes**. A formal
+assessment should use standardized innovations if their variances are
+available from the filter; unstandardized residuals are less directly
+comparable across events.
+
+```{r residual-trajectories, fig.width=14, fig.height=8}
+ggplot(compare_df, aes(t, Residual)) +
+  geom_line(color = "steelblue", linewidth = 0.5, na.rm = TRUE) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "firebrick") +
+  facet_wrap(~Event, scales = "free_x", ncol = 2) +
+  labs(title = "One-step prediction residuals by event",
+       x = "Time since event start (hours)", y = "Observed - predicted (1000 m³)") +
+  theme_minimal()
+```
+
+```{r qq-all, fig.width=11, fig.height=8}
+compare_df %>%
+  filter(is.finite(Residual)) %>%
+  ggplot(aes(sample = Residual)) +
+  stat_qq(size = 0.7, alpha = 0.7) +
+  stat_qq_line(color = "firebrick") +
+  facet_wrap(~Event, scales = "free", ncol = 2) +
+  labs(title = "Normal Q-Q plots: one-step prediction residuals",
+       x = "Theoretical normal quantile", y = "Observed residual quantile") +
+  theme_minimal()
+```
+
+```{r acf-all, fig.width=14, fig.height=9}
+op <- par(mfrow = c(3, 2), mar = c(3, 3, 3, 1))
+for (id in names(event_data)) {
+  r <- compare_df$Residual[compare_df$Event == id]
+  r <- r[is.finite(r)]
+  if (length(r) > 4) acf(r, main = paste("Event", id), na.action = na.pass)
+}
+par(op)
+```
+
+# Deterministic state simulations and overflow
+
+These plots complement, but do not replace, the EKF model evaluation. We
+simulate the **same drift equations** used in `ctsmTMB` (including the smooth
+pumping term). Like your original R Markdown, this uses `deSolve`.
+
+The supplied rainfall/pumpflow values represent five-minute averages. The
+simulation below treats each as a **forward-held value**. The precise
+interpolation used internally by `ctsmTMB` should be verified before treating
+these deterministic trajectories as exactly comparable to its EKF integration.
+
+```{r deterministic-simulation}
+# Forward, piecewise-constant interpolation; each observation held until next.
+forward_hold <- function(t, values) {
+  approxfun(t, values, method = "constant", f = 0, rule = 2)
+}
+
+simulate_event <- function(id, p) {
+  d <- event_data[[id]]
+  rain <- forward_hold(d$t, d$Rainfall)
+  pump <- forward_hold(d$t, d$Pumpflow)
+
+  ode_rhs <- function(t, state, parameters) {
+    with(as.list(c(state, parameters)), {
+      overflow <- (3 / Ko) * x2 / (1 + exp(-2 * (x2 - beta)))
+      pumping <- pump(t) * x4^2 / (x4^2 + PUMP_EPS^2)
+      list(c(
+        A * rain(t) - (3 / K1) * x1,
+        (3 / K1) * x1 - (3 / K2) * x2 - overflow,
+        overflow - (3 / K3) * x3,
+        (3 / K3) * x3 - pumping
+      ))
+    })
+  }
+
+  initial <- c(x1 = 0, x2 = 0, x3 = 0, x4 = d$Y[1])
+  sim <- as.data.frame(deSolve::ode(
+    y = initial, times = d$t, func = ode_rhs, parms = p,
+    method = "lsoda"
+  ))
+  sim$Event <- id
+  sim$overflow <- (3 / p["Ko"]) * sim$x2 /
+    (1 + exp(-2 * (sim$x2 - p["beta"])))
+  sim$pumping <- d$Pumpflow * sim$x4^2 / (sim$x4^2 + PUMP_EPS^2)
+  sim$Observed <- d$Y
+  sim
+}
+
+sim_all <- bind_rows(lapply(names(event_data), simulate_event, p = theta_hat))
+write.csv(sim_all, file.path(OUT_DIR, "joint_deterministic_states.csv"), row.names = FALSE)
+```
+
+```{r deterministic-storage, fig.width=14, fig.height=9}
+sim_all %>%
+  select(Event, time, Observed, x4) %>%
+  rename(Model = x4) %>%
+  pivot_longer(c(Observed, Model), names_to = "Series", values_to = "Volume") %>%
+  ggplot(aes(time, Volume, color = Series)) +
+  geom_line(linewidth = 0.65) +
+  facet_wrap(~ Event, scales = "free_x", ncol = 2) +
+  labs(title = "Deterministic open-loop storage simulations",
+       subtitle = "Same fitted parameters for all events; no observation updates",
+       x = "Time since event start (hours)", y = "Storage (1000 m³)") +
+  theme_minimal()
+```
+
+```{r state-trajectories, fig.width=14, fig.height=10}
+sim_all %>%
+  select(Event, time, x1, x2, x3, x4) %>%
+  pivot_longer(c(x1, x2, x3, x4), names_to = "State", values_to = "Volume") %>%
+  ggplot(aes(time, Volume)) +
+  geom_line(linewidth = 0.45) +
+  facet_grid(State ~ Event, scales = "free_y") +
+  labs(title = "Four deterministic state trajectories, six events",
+       x = "Time (hours)", y = "Volume (1000 m³)") +
+  theme_bw()
+```
+
+```{r overflow, fig.width=14, fig.height=8}
+ggplot(sim_all, aes(time, overflow)) +
+  geom_line(color = "steelblue", linewidth = 0.7) +
+  facet_wrap(~Event, scales = "free_x", ncol = 2) +
+  labs(title = "Estimated nonlinear sewer overflow for all events",
+       x = "Time since event start (hours)",
+       y = "Overflow (1000 m³/hour)") +
+  theme_minimal()
+```
+
+# Discussion and limitations
+
+- **Joint estimation:** All six events contribute to one shared estimate;
+  initial states and EKF likelihood calculations reset per event.
+- **Identifiability:** Check whether `Ko` or `beta` approaches their bounds;
+  the product of their effects may be hard to identify from storage alone.
+- **Physical constraints:** The smooth pumping term reduces pumping near zero
+  water volume, but does not rigorously impose `x4 >= 0`; process noise is
+  additive and unconstrained.
+- **Input timing:** The measurements are interval averages. Verify `ctsmTMB`
+  input handling or align the data to the correct interval convention.
+- **Fit assessment:** Compare one-step EKF predictions and residuals with
+  deterministic open-loop trajectories, which can drift substantially.
+- **Inference:** Standard errors are not reported automatically for this
+  manually optimized *sum* of likelihoods. A joint Hessian and appropriate
+  diagnostics would be needed for reliable confidence intervals.
+- **Numerical validation:** Optimization convergence should be confirmed,
+  ideally with multiple starting values. Large parameter shifts can indicate
+  weak identifiability or local optima.
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```
+
+```{r}
+library(ggplot2)
+library(dplyr)
+
+# Combine residuals from all six events
+qq_data <- compare_df %>%
+  filter(is.finite(Observed), is.finite(Predicted)) %>%
+  mutate(Residual = Observed - Predicted)
+
+# Combined Q-Q plot
+ggplot(qq_data, aes(sample = Residual)) +
+  stat_qq(size = 1, alpha = 0.6) +
+  stat_qq_line(color = "red", linewidth = 1) +
+  labs(
+    title = "Q-Q Plot of Residuals Across All Six Events",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal()
+```
+
+
+```{r}
+library(ggplot2)
+library(patchwork)
+
+# Calculate residuals
+compare_df$Residual <- compare_df$Observed - compare_df$Predicted
+
+# Plot 1: Predicted vs. Observed
+p1 <- ggplot(compare_df, aes(x = Observed, y = Predicted)) +
+  geom_point(alpha = 0.4, size = 1.5, color = "steelblue") +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    color = "red",
+    linetype = "dashed",
+    linewidth = 1
+  ) +
+  coord_equal() +
+  labs(
+    title = "Predicted vs. Observed",
+    x = "Observed Volume (1000 m³)",
+    y = "Predicted Volume (1000 m³)"
+  ) +
+  theme_minimal()
+
+# Plot 2: Q-Q Plot
+p2 <- ggplot(compare_df, aes(sample = Residual)) +
+  stat_qq(alpha = 0.4, size = 1.5, color = "steelblue") +
+  stat_qq_line(color = "red", linewidth = 1) +
+  labs(
+    title = "Q-Q Plot of Residuals",
+    x = "Theoretical Quantiles",
+    y = "Sample Quantiles"
+  ) +
+  theme_minimal()
+
+# Combine side by side
+combined_plot <- p1 + p2 +
+  plot_layout(ncol = 2) +
+  plot_annotation(
+    title = "Model Evaluation – All Six Events"
+  )
+
+combined_plot
+
+```
+
+```{r}
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+# Prepare data
+plot_df <- compare_df %>%
+  select(Event, t, Observed, Predicted) %>%
+  pivot_longer(
+    cols = c(Observed, Predicted),
+    names_to = "Type",
+    values_to = "Volume"
+  )
+
+# Plot all six events
+ggplot(plot_df, aes(x = t, y = Volume, color = Type)) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ Event, nrow = 2, ncol = 3, scales = "free_x") +
+  scale_color_manual(
+    values = c("Observed" = "black", "Predicted" = "steelblue")
+  ) +
+  labs(
+    title = "Observed vs. Predicted Storage Volume",
+    subtitle = "Joint model estimation across all six events",
+    x = "Time (hours)",
+    y = "Storage Volume (1000 m³)",
+    color = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    strip.text = element_text(face = "bold"),
+    plot.title = element_text(face = "bold")
+  )
+```
+
